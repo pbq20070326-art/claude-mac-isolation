@@ -1,0 +1,30 @@
+# ==============================================================================
+# 前置机场中转多节点池示例（运行 scripts/configure-proxy.py 会自动生成 proxy/airport-provider.yaml）
+# 建议配置多条不同协议/不同地区线路，单条故障时自动秒切，最终落地住宅 IP 保持不变
+# ==============================================================================
+proxies:
+  - name: "US-Relay-AnyTLS"
+    type: anytls
+    server: "relay-us.example.com"
+    port: 443
+    password: "YOUR_RELAY_PASSWORD"
+    sni: "relay-us.example.com"
+    client-fingerprint: "chrome"
+    udp: true
+
+  - name: "HK-Relay-Hysteria2"
+    type: hysteria2
+    server: "relay-hk.example.com"
+    port: 8443
+    password: "YOUR_RELAY_PASSWORD"
+    up: 3000
+    down: 3000
+
+  - name: "JP-Relay-VMess"
+    type: vmess
+    server: "relay-jp.example.com"
+    port: 443
+    uuid: "00000000-0000-0000-0000-000000000000"
+    alterId: 0
+    cipher: "auto"
+    network: "ws"
