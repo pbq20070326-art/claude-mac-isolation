@@ -9,9 +9,12 @@ Claude 隔离账户 - 启动前 10 项硬核环境安检引擎 (claude-preflight
 """
 
 import argparse
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import grp
 import json
 import os
+import plistlib
 import pwd
 import socket
 import subprocess
@@ -105,6 +108,89 @@ def fetch_exit_info(proxy_port: int) -> tuple:
         except json.JSONDecodeError:
             pass
     return False, {"error": res.stderr.strip() or "代理请求超时"}
+
+
+def derive_locale_tags(target_locale: str) -> tuple:
+    """从 TARGET_LOCALE（如 en_US.UTF-8）推导 (en_US, en-US, en)"""
+    locale_base = target_locale.split(".", 1)[0].strip() or "en_US"
+    lang_primary = locale_base.replace("_", "-")
+    lang_fallback = locale_base.split("_", 1)[0]
+    return locale_base, lang_primary, lang_fallback
+
+
+def parse_http_date_skew(date_header_value: str, local_epoch: float) -> float:
+    """计算本地 UTC 时间戳与 HTTP Date 响应头的绝对偏差（秒）"""
+    server_dt = parsedate_to_datetime(date_header_value.strip())
+    if server_dt.tzinfo is None:
+        server_dt = server_dt.replace(tzinfo=timezone.utc)
+    return abs(local_epoch - server_dt.timestamp())
+
+
+def check_utc_clock_skew(proxy_port: int, max_skew_seconds: float = 5.0) -> tuple:
+    """经隔离代理读取 HTTPS Date 响应头，校验本机 UTC 时钟偏差（无需放行 UDP 123）"""
+    for url in ("https://ipinfo.io", "https://api.ipify.org"):
+        t_before = time.time()
+        res = subprocess.run(
+            [
+                "/usr/bin/curl",
+                "-sSI",
+                "--max-time",
+                "8",
+                "--proxy",
+                f"socks5h://127.0.0.1:{proxy_port}",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        t_after = time.time()
+        if res.returncode != 0:
+            continue
+        for line in res.stdout.splitlines():
+            if line.lower().startswith("date:"):
+                raw_date = line.split(":", 1)[1].strip()
+                try:
+                    skew = parse_http_date_skew(raw_date, (t_before + t_after) / 2.0)
+                    ok = skew <= max_skew_seconds
+                    return ok, f"偏差={skew:.1f}s (阈值≤{max_skew_seconds:.0f}s)"
+                except (TypeError, ValueError):
+                    continue
+    return False, "未能获取远端 UTC 时间"
+
+
+def read_macos_global_locale() -> tuple:
+    """读取当前用户实时生效的 macOS AppleLanguages 与 AppleLocale"""
+    res = subprocess.run(
+        ["/usr/bin/defaults", "export", "-g", "-"],
+        capture_output=True,
+    )
+    if res.returncode == 0 and res.stdout:
+        try:
+            data = plistlib.loads(res.stdout)
+            langs = data.get("AppleLanguages") or []
+            if isinstance(langs, str):
+                langs = [langs]
+            locale = str(data.get("AppleLocale", "")).strip()
+            return [str(x) for x in langs], locale
+        except Exception:
+            pass
+    return [], ""
+
+
+def read_chrome_policy(isolated_user: str, user_plist: Path = None) -> tuple:
+    """优先读取 macOS 托管策略 plist，不存在时回退至当前用户 Chrome 偏好 plist"""
+    managed_path = Path(f"/Library/Managed Preferences/{isolated_user}/com.google.Chrome.plist")
+    fallback_path = user_plist or (Path.home() / "Library/Preferences/com.google.Chrome.plist")
+    for label, path in (("托管策略", managed_path), ("用户偏好", fallback_path)):
+        if path.is_file():
+            try:
+                with path.open("rb") as f:
+                    data = plistlib.load(f)
+                if isinstance(data, dict):
+                    return label, data
+            except Exception:
+                continue
+    return "", {}
 
 
 def gui_alert(title: str, message: str):
@@ -267,23 +353,42 @@ def run_all_checks(cfg: dict) -> list:
     ))
 
     # ------------------------------------------------------------------
-    # 安检 09/10：会话时区 (TZ) 与语言区域 (Locale) 对齐校验
+    # 安检 09/10：时区 (TZ)、macOS 原生语言区域与 UTC 时钟偏差校验
     # ------------------------------------------------------------------
+    locale_base, lang_primary, lang_fallback = derive_locale_tags(target_locale)
     curr_tz = os.environ.get("TZ", "").strip()
     curr_lang = os.environ.get("LANG", "").strip()
     ip_tz = str(exit_info.get("timezone", "")).strip()
     tz_match = (curr_tz == target_tz) and (not ip_tz or curr_tz == ip_tz)
-    lang_ok = curr_lang.startswith("en_")
-    ok9 = tz_match and lang_ok
+    lang_ok = curr_lang.lower().startswith(locale_base.lower()) or curr_lang.lower().startswith(f"{lang_fallback.lower()}_")
+
+    apple_langs, apple_locale = read_macos_global_locale()
+    apple_first = apple_langs[0] if apple_langs else ""
+    apple_lang_ok = (
+        bool(apple_first)
+        and (apple_first.lower() == lang_primary.lower() or apple_first.lower().startswith(f"{lang_fallback.lower()}-"))
+        and not apple_first.lower().startswith("zh")
+    )
+    apple_locale_ok = (apple_locale.lower() == locale_base.lower()) or apple_locale.lower().startswith(f"{lang_fallback.lower()}_")
+
+    skew_ok, skew_msg = check_utc_clock_skew(proxy_port) if proxy_up else (False, "代理离线")
+
+    ok9 = tz_match and lang_ok and apple_lang_ok and apple_locale_ok and skew_ok
     results.append((
         "09/10",
-        "时区 (TZ) 与语言区域对齐",
+        "时区 (TZ)、语言区域与 UTC 时钟校验",
         ok9,
-        f"当前TZ={curr_tz or '未设'} (目标={target_tz}, IP实际={ip_tz or '未知'}) | LANG={curr_lang or '未设'}",
+        (
+            f"TZ={curr_tz or '未设'}(目标={target_tz}, IP={ip_tz or '未知'}) | "
+            f"LANG={curr_lang or '未设'} | "
+            f"AppleLanguages={apple_langs[:2] or '未设'} | "
+            f"AppleLocale={apple_locale or '未设'} | "
+            f"UTC时钟:{skew_msg}"
+        ),
     ))
 
     # ------------------------------------------------------------------
-    # 安检 10/10：WebRTC 锁死策略与高危抓包/代理污染排查
+    # 安检 10/10：Chrome 托管策略 (WebRTC/语言) 与高危抓包进程排查
     # ------------------------------------------------------------------
     bad_procs = []
     ps_out = subprocess.run(["/bin/ps", "-u", str(curr_uid), "-o", "comm="], capture_output=True, text=True).stdout
@@ -291,25 +396,32 @@ def run_all_checks(cfg: dict) -> list:
         if suspect.lower() in ps_out.lower():
             bad_procs.append(suspect)
 
-    chrome_policy = Path.home() / "Library/Preferences/com.google.Chrome.plist"
-    webrtc_ok = False
-    if chrome_policy.exists():
-        pchk = subprocess.run(
-            ["/usr/bin/defaults", "read", "com.google.Chrome", "WebRtcIPHandling"],
-            capture_output=True,
-            text=True,
-        )
-        webrtc_ok = "disable_non_proxied_udp" in pchk.stdout
-    else:
-        # 即使 Chrome 尚未首次生成 plist，启动器也会强制传入 --force-webrtc-ip-handling-policy
-        webrtc_ok = True
+    policy_src, policy_data = read_chrome_policy(isolated_user)
+    webrtc_ok = policy_data.get("WebRtcIPHandling") == "disable_non_proxied_udp"
+    app_locale = str(policy_data.get("ApplicationLocaleValue", "")).strip()
+    forced_langs = policy_data.get("ForcedLanguages") or []
+    if isinstance(forced_langs, str):
+        forced_langs = [forced_langs]
+    forced_langs = [str(x).strip() for x in forced_langs if str(x).strip()]
 
-    ok10 = (len(bad_procs) == 0) and webrtc_ok
+    ui_locale_ok = app_locale.lower() == lang_primary.lower()
+    forced_lang_ok = (
+        bool(forced_langs)
+        and forced_langs[0].lower() == lang_primary.lower()
+        and not any(l.lower().startswith("zh") for l in forced_langs)
+    )
+
+    ok10 = (len(bad_procs) == 0) and webrtc_ok and ui_locale_ok and forced_lang_ok
     results.append((
         "10/10",
-        "WebRTC 策略与抓包进程排查",
+        "Chrome 托管策略 (WebRTC/语言) 与抓包排查",
         ok10,
-        f"异常进程={bad_procs or '无'} | Chrome WebRTC防泄露策略={'就绪' if webrtc_ok else '未锁定'}",
+        (
+            f"异常进程={bad_procs or '无'} | 策略来源={policy_src or '未找到'} | "
+            f"WebRTC锁定={webrtc_ok} | "
+            f"ApplicationLocaleValue={app_locale or '未设'} | "
+            f"ForcedLanguages={forced_langs or '未设'}"
+        ),
     ))
 
     return results
