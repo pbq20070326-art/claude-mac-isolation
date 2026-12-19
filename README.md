@@ -59,7 +59,7 @@ flowchart LR
    - 支持**多协议跳板池（AnyTLS / Hysteria2 / VMess / Trojan / SS）30s 主动探活秒切 + 直连应急 Fallback**，单条机场节点挂掉自动无感切换，最终落地的静态住宅 IP 恒定不变。
    - 目标域名强制走远端解析，本地 `53` 端口封死，彻底杜绝 DNS 泄露。
 4. **启动前 10 项硬核环境安检（`claude-preflight`）**：
-   - 每次启动前自动实测：账户非管理员身份、`pf` 规则与守护心跳、IPv4/IPv6 直连穿刺拦截、主账号代理防串号、物理网卡绑定、**静态住宅出口 IP 100% 精确匹配**、国家/ASN 纯净度、远程 DNS、进程级 `TZ` 时区与 `en_US` 语言对齐（不改主账号系统时钟）、WebRTC 锁死与抓包软件排查。
+   - 每次启动前自动实测：账户非管理员身份、`pf` 规则与守护心跳、IPv4/IPv6 直连穿刺拦截、主账号代理防串号、物理网卡绑定、**静态住宅出口 IP 100% 精确匹配**、国家/ASN 纯净度、远程 DNS、进程级 `TZ` 时区 + `AppleLanguages` / `AppleLocale` 语言对齐 + **UTC 时钟偏差校验**（不改主账号系统时钟）、Chrome 托管策略（WebRTC + `ApplicationLocaleValue` + `ForcedLanguages`）与抓包软件排查。
 5. **智能分级秒杀熔断守护（`watchdog.py`）**：
    - **0 容忍真实泄露风险**：一旦 `pf` 被异常关闭或出口公网 IP 发生漂移，毫秒级 `lockdown` 全断网并 `SIGKILL` 强杀隔离账户下全部 Claude 与浏览器进程。
    - **抗 Wi-Fi 瞬时抖动**：普通几秒钟的 Wi-Fi 漫游波动由内核 `pf` 兜底锁死直连，绝不误杀用户正在登录或工作的窗口。
@@ -107,7 +107,7 @@ sudo bash scripts/verify-all.sh
 
 切入 `Claude Workspace` 隔离账户后，打开 `~/Applications`（建议将以下三个图标拖入底部 Dock 栏）：
 
-- **`Chrome Isolated.app`**：首次打开点击「设为默认浏览器」。已通过 macOS 用户级托管策略（`/Library/Managed Preferences/<user>/com.google.Chrome.plist`）强制锁死静态住宅代理、禁用内置 DoH/异步 DNS、锁死 WebRTC 并对齐目标时区（主账号 Chrome 完全不受影响）。
+- **`Chrome Isolated.app`**：首次打开点击「设为默认浏览器」。已通过 macOS 用户级托管策略（`/Library/Managed Preferences/<user>/com.google.Chrome.plist`）强制锁死静态住宅代理、禁用内置 DoH/异步 DNS、锁死 WebRTC 与界面/请求头语言（`ApplicationLocaleValue` + `ForcedLanguages`，确保 `Accept-Language` 与 `navigator.language` 永远对齐目标英文区域，主账号 Chrome 完全不受影响）。
 - **`Claude Safe.app`**：先自动执行 10 项安检，通过后启动 Claude Desktop（建议将下载的 `Claude.app` 仅放入隔离账户的 `~/Applications`，主账号不可见、永不误点）。点击 Google OAuth 登录时会无缝唤起隔离 Chrome 完成授权。
 - **终端输入 `claude`**：已自动映射至 `/usr/local/bin/claude-safe`，每次运行 Claude Code CLI 前自动 1 秒完成 10 项安检。
 - **`Clean Media.app`**：上传任何图片或视频前，将文件拖到该图标上（或终端执行 `clean-media <文件或目录>`），1 秒抹净所有元数据与 `xattr`。
