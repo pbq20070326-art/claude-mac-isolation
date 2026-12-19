@@ -280,6 +280,19 @@ open(p, "w", encoding="utf-8").write(t.rstrip() + "\n\n")
     printf '%s\n' "$ENV_SNIPPET" >> "$rc"
 done
 
+# 从 TARGET_LOCALE（如 en_US.UTF-8）推导 macOS / Chrome 语言标识
+LOCALE_BASE="${TARGET_LOCALE%%.*}"
+LANG_PRIMARY="${LOCALE_BASE//_/-}"
+LANG_FALLBACK="${LOCALE_BASE%%_*}"
+if [[ "$LANG_PRIMARY" == "$LANG_FALLBACK" ]]; then
+    FORCED_LANG_XML="        <string>${LANG_PRIMARY}</string>"
+    APPLE_LANG_ARGS=("$LANG_PRIMARY")
+else
+    FORCED_LANG_XML="        <string>${LANG_PRIMARY}</string>
+        <string>${LANG_FALLBACK}</string>"
+    APPLE_LANG_ARGS=("$LANG_PRIMARY" "$LANG_FALLBACK")
+fi
+
 # 为隔离账户 GUI 会话注入 launchctl setenv（注意：GUI 应用不设 socks5h://，仅用标准 http:// 避免 Electron XPC 报错）
 cat > "${USER_HOME}/Library/LaunchAgents/com.claude.isolation.env.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -292,7 +305,7 @@ cat > "${USER_HOME}/Library/LaunchAgents/com.claude.isolation.env.plist" <<EOF
     <array>
         <string>/bin/bash</string>
         <string>-c</string>
-        <string>/bin/launchctl unsetenv ALL_PROXY; /bin/launchctl unsetenv all_proxy; /bin/launchctl setenv HTTP_PROXY http://127.0.0.1:${PROXY_PORT}; /bin/launchctl setenv HTTPS_PROXY http://127.0.0.1:${PROXY_PORT}; /bin/launchctl setenv NO_PROXY 127.0.0.1,localhost,::1; /bin/launchctl setenv TZ ${TARGET_TIMEZONE}; /bin/launchctl setenv LANG ${TARGET_LOCALE}</string>
+        <string>/bin/launchctl unsetenv ALL_PROXY; /bin/launchctl unsetenv all_proxy; /bin/launchctl setenv HTTP_PROXY http://127.0.0.1:${PROXY_PORT}; /bin/launchctl setenv HTTPS_PROXY http://127.0.0.1:${PROXY_PORT}; /bin/launchctl setenv NO_PROXY 127.0.0.1,localhost,::1; /bin/launchctl setenv TZ ${TARGET_TIMEZONE}; /bin/launchctl setenv LANG ${TARGET_LOCALE}; /bin/launchctl setenv LC_ALL ${TARGET_LOCALE}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -307,10 +320,17 @@ ISOLATED_UID="$(id -u "$ISOLATED_USER")"
 /bin/launchctl asuser "$ISOLATED_UID" /bin/launchctl setenv HTTP_PROXY "http://127.0.0.1:${PROXY_PORT}" 2>/dev/null || true
 /bin/launchctl asuser "$ISOLATED_UID" /bin/launchctl setenv HTTPS_PROXY "http://127.0.0.1:${PROXY_PORT}" 2>/dev/null || true
 /bin/launchctl asuser "$ISOLATED_UID" /bin/launchctl setenv TZ "${TARGET_TIMEZONE}" 2>/dev/null || true
+/bin/launchctl asuser "$ISOLATED_UID" /bin/launchctl setenv LANG "${TARGET_LOCALE}" 2>/dev/null || true
+/bin/launchctl asuser "$ISOLATED_UID" /bin/launchctl setenv LC_ALL "${TARGET_LOCALE}" 2>/dev/null || true
+
+# 仅对隔离账户写入 macOS 原生语言与区域偏好（主账号中文界面完全不受影响）
+# 让 Claude Desktop (Cocoa/Electron) 的 navigator.language 与 Intl 区域同样对齐目标英文环境
+/usr/bin/sudo -u "$ISOLATED_USER" -H /usr/bin/defaults write NSGlobalDomain AppleLanguages -array "${APPLE_LANG_ARGS[@]}"
+/usr/bin/sudo -u "$ISOLATED_USER" -H /usr/bin/defaults write NSGlobalDomain AppleLocale -string "$LOCALE_BASE"
 
 # 写入隔离账户专属 Chrome 托管策略 (/Library/Managed Preferences/<user>/com.google.Chrome.plist)
 # 仅对隔离账户生效（主账号完全不受影响）：即使 Claude 桌面端 OAuth 登录直接唤起系统默认 Chrome，
-# 也 100% 强制锁死静态住宅代理、禁用内置异步 DNS/DoH、锁死 WebRTC 防泄露！
+# 也 100% 强制锁死静态住宅代理、禁用内置异步 DNS/DoH、锁死 WebRTC、并锁死 Accept-Language 与 UI 语言！
 MANAGED_DIR="/Library/Managed Preferences/${ISOLATED_USER}"
 mkdir -p "$MANAGED_DIR"
 chmod 755 "/Library/Managed Preferences" "$MANAGED_DIR"
@@ -331,6 +351,12 @@ cat > "${MANAGED_DIR}/com.google.Chrome.plist" <<EOF
     <false/>
     <key>DnsOverHttpsMode</key>
     <string>off</string>
+    <key>ApplicationLocaleValue</key>
+    <string>${LANG_PRIMARY}</string>
+    <key>ForcedLanguages</key>
+    <array>
+${FORCED_LANG_XML}
+    </array>
 </dict>
 </plist>
 EOF
@@ -338,7 +364,7 @@ EOF
 chmod 644 "${MANAGED_DIR}/com.google.Chrome.plist"
 chown root:wheel "${MANAGED_DIR}/com.google.Chrome.plist"
 
-/usr/bin/sudo -u "$ISOLATED_USER" /usr/bin/defaults write com.google.Chrome WebRtcIPHandling -string "disable_non_proxied_udp" 2>/dev/null || true
+/usr/bin/sudo -u "$ISOLATED_USER" -H /usr/bin/defaults write com.google.Chrome WebRtcIPHandling -string "disable_non_proxied_udp" 2>/dev/null || true
 
 chown -R "${ISOLATED_USER}:staff" "${USER_HOME}/.zshrc" "${USER_HOME}/.zprofile" "${USER_HOME}/Library/LaunchAgents"
 
