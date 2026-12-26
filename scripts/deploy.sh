@@ -133,20 +133,11 @@ fi
 # ------------------------------------------------------------------------------
 # 3. 写入并激活内核 pf 隔离锚点规则（不修改 /etc/pf.conf）
 # ------------------------------------------------------------------------------
-echo "[3/7] 生成并激活内核 pf 防直连与系统代理透明劫持规则..."
-EXTRA_PORTS=$(/usr/sbin/scutil --proxy 2>/dev/null | /usr/bin/awk '/(HTTPPort|HTTPSPort|SOCKSPort)/ {print $3}' | /usr/bin/sort -u | /usr/bin/tr '\n' ' ' || true)
-EXTRA_CSV=""
-for ep in $EXTRA_PORTS; do
-    if [[ "$ep" =~ ^[0-9]+$ && "$ep" != "$PROXY_PORT" && "$ep" != "$CONTROLLER_PORT" && ( "$ep" -lt 7890 || "$ep" -gt 7899 ) ]]; then
-        EXTRA_CSV="${EXTRA_CSV}, ${ep}"
-    fi
-done
-
+echo "[3/7] 生成并激活内核 pf 防直连与主账号代理硬隔离规则..."
 /usr/bin/sed \
     -e "s/__ISOLATED_USER__/${ISOLATED_USER}/g" \
     -e "s/__PROXY_PORT__/${PROXY_PORT}/g" \
     -e "s/__CONTROLLER_PORT__/${CONTROLLER_PORT}/g" \
-    -e "s/10808, 10809/10808, 10809${EXTRA_CSV}/g" \
     "${PROJECT_DIR}/pf/com.claude.isolation.pf.tpl" > /etc/pf.anchors/com.claude.isolation
 chmod 644 /etc/pf.anchors/com.claude.isolation
 chown root:wheel /etc/pf.anchors/com.claude.isolation
