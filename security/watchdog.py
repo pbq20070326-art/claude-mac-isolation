@@ -1,23 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Claude 隔离账户 - 毫秒级防泄露秒杀熔断守护进程 (root LaunchDaemon)
+Claude 隔离账户 - 本地巡检与异常断网保护守护进程 (root LaunchDaemon)
 
-精准分级熔断策略（兼顾 0 泄露绝对安全 与 Wi-Fi 瞬时抖动下的高可用）：
-  1. 【一级高危：真实泄露风险 -> 0 容忍毫秒级 lockdown + SIGKILL 秒杀全部敏感进程】
-     - 内核 pf 防火墙被意外关闭，或隔离锚点规则被清空且自动重载失败
-     - 实测出口公网 IP 发生漂移（返回了非空公网 IP 且 != EXPECTED_EXIT_IP）
-  2. 【二级波动：Wi-Fi 瞬时漫游 / 中转节点切备 -> pf 内核层仍在 100% 阻断直连，零泄露风险】
-     - 仅记录重连状态并在恢复后自动校验出口 IP，绝不误杀用户正在登录/使用的 Claude 与 Chrome 窗口！
-     - 若代理进程端口本地挂死，立即自动拉起 Mihomo。
+核心机制（按静态安全审查整改）：
+  1. 秒级非阻塞主循环（1.0s）：
+     - 核验内核 pf 启用状态与隔离锚点实际规则（区分 normal / lockdown / degraded）；
+     - 独立校验防火墙封锁与进程终止两个结果，绝不因命令未检查退出码而误报“已锁死”；
+     - 若封锁或恢复命令失败，保持告警/重试状态，绝不错误跳过后续巡检。
+  2. 独立后台线程定期核对出口 IP（默认活跃 15s / 空闲 60s）：
+     - 即使外部测 IP 服务全部超时（最多 18s），也绝不阻塞 1s 主循环与心跳写入；
+     - 明确记录 ip_check_status (verified / mismatch / unknown) 与 last_ip_verified_epoch。
+  3. 实时对照组探测（供 claude-preflight 消除假阳性）：
+     - 以 root 身份探测 19090 / 7890 / 9090 / 53 实际监听状态与主机全局 IPv6 状态；
+     - 在 [::1]:19091 维持轻量只读 IPv6 回环对照端口（立即关闭连接，pf 禁止隔离用户访问），
+       使无外网 IPv6 的环境也能提供真实的 inet6 拦截对照。
+  4. 快速用户切换（/dev/console）系统代理自动跟随：
+     - 切入隔离账户桌面时自动切换系统代理至 127.0.0.1:proxy_port，切回主账号即自动还原。
 """
 
 import json
 import os
 import pwd
+import re
 import signal
 import socket
 import subprocess
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -29,10 +38,11 @@ LOG_DIR = Path("/var/log/claude-isolation")
 
 CONF_FILE = ETC_DIR / "config.env"
 STATE_FILE = RUN_DIR / "state.json"
+SAVED_PROXY_FILE = RUN_DIR / "saved_sysproxy.json"
 FUSE_LOG = LOG_DIR / "fuse.log"
 ANCHOR_NAME = "com.apple/900.claude_isolation"
+IPV6_CONTROL_PORT = 19091
 
-# 仅匹配真实可执行程序名（避免 /Users/claude/... 路径名本身含 claude 导致误匹配后台无关进程）
 SENSITIVE_BIN_NAMES = (
     "claude",
     "claude helper",
@@ -58,6 +68,7 @@ def load_env() -> dict:
     cfg = {
         "ISOLATED_USER": "claude",
         "PROXY_PORT": "17890",
+        "CONTROLLER_PORT": "19090",
         "EXPECTED_EXIT_IP": "",
         "PHYSICAL_NIC": "auto",
         "WATCHDOG_LOCAL_INTERVAL": "1.0",
@@ -73,22 +84,128 @@ def load_env() -> dict:
     return cfg
 
 
-def check_pf() -> tuple:
-    info = subprocess.run(["/sbin/pfctl", "-s", "info"], capture_output=True, text=True).stdout
-    enabled = "Status: Enabled" in info
-    rules_out = subprocess.run(
+def check_pf_detailed() -> tuple:
+    """返回 (pf_enabled: bool, anchor_count: int, mode: 'normal'|'lockdown'|'degraded')"""
+    info_res = subprocess.run(["/sbin/pfctl", "-s", "info"], capture_output=True, text=True)
+    enabled = (info_res.returncode == 0) and ("Status: Enabled" in info_res.stdout)
+
+    rules_res = subprocess.run(
         ["/sbin/pfctl", "-a", ANCHOR_NAME, "-sr"], capture_output=True, text=True
-    ).stdout
-    rules = [l for l in rules_out.splitlines() if l.strip()]
-    return enabled, len(rules)
+    )
+    if rules_res.returncode != 0:
+        return enabled, 0, "degraded"
+
+    rules = [l.strip() for l in rules_res.stdout.splitlines() if l.strip()]
+    count = len(rules)
+    if not enabled or count == 0:
+        return enabled, count, "degraded"
+
+    has_pass = any(r.startswith("pass ") for r in rules)
+    has_block_all_user = any(r.startswith("block return out quick") for r in rules)
+    has_non_lo_block = any("on ! lo0" in r and r.startswith("block ") for r in rules)
+
+    if (not has_pass) and has_block_all_user:
+        return True, count, "lockdown"
+    if has_pass and has_non_lo_block and count >= 4:
+        return True, count, "normal"
+    return True, count, "degraded"
 
 
-def check_proxy_port(port: int) -> bool:
+def apply_pf_action(action: str, script_path: Path = None) -> tuple:
+    """
+    执行 load-pf.sh load|lockdown，严格核验退出码与实际内核状态。
+    返回 (ok: bool, detail: str, actual_mode: str)。
+    """
+    script = script_path or (LIBEXEC_DIR / "load-pf.sh")
+    expected_mode = "lockdown" if action == "lockdown" else "normal"
+    res = subprocess.run(["/bin/bash", str(script), action], capture_output=True, text=True)
+    pf_enabled, anchor_count, actual_mode = check_pf_detailed()
+
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).strip() or f"exit={res.returncode}"
+        return False, f"命令执行失败(exit={res.returncode}): {err}；当前内核状态={actual_mode}", actual_mode
+
+    if actual_mode != expected_mode:
+        return (
+            False,
+            f"命令虽返回0，但内核实际状态不符(期望={expected_mode}, 实测={actual_mode}, enabled={pf_enabled}, rules={anchor_count})",
+            actual_mode,
+        )
+
+    return True, f"已确认内核状态={actual_mode} (rules={anchor_count})", actual_mode
+
+
+def check_tcp_open(host: str, port: int, family=socket.AF_INET, timeout: float = 0.4) -> bool:
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-            return True
+        sock.connect((host, port))
+        return True
     except OSError:
         return False
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def check_host_has_global_ipv6() -> bool:
+    """检查宿主机是否拥有全局 IPv6 单播地址（非 ::1、非 fe80:: 链路本地）"""
+    res = subprocess.run(["/sbin/ifconfig"], capture_output=True, text=True)
+    for line in res.stdout.splitlines():
+        s = line.strip()
+        if not s.startswith("inet6 "):
+            continue
+        addr = s.split()[1].split("%")[0].lower()
+        if addr in ("::1", "::") or addr.startswith(("fe80:", "fc", "fd")):
+            continue
+        return True
+    return False
+
+
+class IPv6ControlListener:
+    """在 [::1]:19091 维持轻量级只读对照套接字，供安检核验 pf inet6 拦截规则"""
+
+    def __init__(self, port: int = IPV6_CONTROL_PORT):
+        self.port = port
+        self._sock = None
+        self._stop = threading.Event()
+        self.running = False
+
+    def start(self):
+        try:
+            s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("::1", self.port))
+            s.listen(8)
+            s.settimeout(1.0)
+            self._sock = s
+            self.running = True
+            t = threading.Thread(target=self._serve, daemon=True)
+            t.start()
+        except OSError as e:
+            self.running = False
+            log(f"⚠️ 无法启动 IPv6 对照探针 [::1]:{self.port}: {e}")
+
+    def _serve(self):
+        while not self._stop.is_set() and self._sock is not None:
+            try:
+                conn, _ = self._sock.accept()
+                conn.close()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    def stop(self):
+        self._stop.set()
+        self.running = False
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
 
 
 def get_bound_nic() -> str:
@@ -156,9 +273,20 @@ def notify_user(uid: int, title: str, msg: str):
     )
 
 
-def trigger_fuse(uid: int, reason: str):
-    log(f"🚨 【触发高危防泄露秒杀熔断】原因: {reason}", fuse=True)
-    subprocess.run(["/bin/bash", str(LIBEXEC_DIR / "load-pf.sh"), "lockdown"], capture_output=True)
+def trigger_fuse(uid: int, reason: str, notify: bool = True) -> dict:
+    """
+    独立执行并校验两项保护动作：
+      1. 防火墙全封锁 (load-pf.sh lockdown + 内核状态复核)
+      2. 敏感进程终止 (SIGKILL + 残留进程复核)
+    绝不在封锁失败时误报“已锁死网络”。
+    """
+    log(f"🚨 【触发异常断网保护】原因: {reason}", fuse=True)
+
+    pf_locked, pf_msg, actual_mode = apply_pf_action("lockdown")
+    if pf_locked:
+        log(f"  🔒 防火墙封锁成功: {pf_msg}", fuse=True)
+    else:
+        log(f"  ❌ 防火墙封锁失败: {pf_msg}", fuse=True)
 
     targets = find_sensitive_pids(uid)
     killed = 0
@@ -170,11 +298,37 @@ def trigger_fuse(uid: int, reason: str):
         except (ProcessLookupError, PermissionError):
             pass
 
-    notify_user(
-        uid,
-        "🚨 Claude 防泄露熔断已触发",
-        f"{reason} — 已瞬间强杀 {killed} 个进程并锁死网络！",
-    )
+    remaining = len(find_sensitive_pids(uid))
+    if remaining > 0:
+        log(f"  ⚠️ 进程终止后仍有 {remaining} 个残留敏感进程", fuse=True)
+
+    if notify:
+        if pf_locked and remaining == 0:
+            notify_user(
+                uid,
+                "🚨 Claude 异常断网保护已生效",
+                f"{reason} — 已终止 {killed} 个相关进程，并复核 PF 全封锁已生效。",
+            )
+        elif not pf_locked:
+            notify_user(
+                uid,
+                "❌ 严重警告：PF 防火墙封锁失败",
+                f"{reason} — 尝试终止进程(已杀{killed}/残留{remaining})，但防火墙封锁未生效！请立即手动断网排查。",
+            )
+        else:
+            notify_user(
+                uid,
+                "⚠️ Claude 保护已触发（存在残留进程）",
+                f"{reason} — PF 全封锁已生效，但仍有 {remaining} 个残留进程，请手动退出。",
+            )
+
+    return {
+        "pf_locked": pf_locked,
+        "pf_mode": actual_mode,
+        "pf_msg": pf_msg,
+        "killed": killed,
+        "remaining": remaining,
+    }
 
 
 def probe_exit_ip(port: int) -> str:
@@ -203,6 +357,169 @@ def probe_exit_ip(port: int) -> str:
     return ""
 
 
+class ExitIPProber:
+    """非阻塞后台出口 IP 探活器：彻底避免外部查询超时（最高 18s）卡住 1s 主循环"""
+
+    def __init__(self, probe_fn=probe_exit_ip):
+        self._probe_fn = probe_fn
+        self._lock = threading.Lock()
+        self._in_flight = False
+        self.status = "unknown"  # verified | mismatch | unknown
+        self.last_probe_ip = ""
+        self.last_verified_ip = ""
+        self.last_verified_epoch = 0.0
+        self.last_probe_epoch = 0.0
+        self._has_new_result = False
+
+    def trigger_async(self, port: int, expected_ip: str) -> bool:
+        with self._lock:
+            if self._in_flight:
+                return False
+            self._in_flight = True
+        t = threading.Thread(target=self._run, args=(port, expected_ip), daemon=True)
+        t.start()
+        return True
+
+    def _run(self, port: int, expected_ip: str):
+        try:
+            ip = self._probe_fn(port)
+        except Exception:
+            ip = ""
+        now = time.time()
+        with self._lock:
+            self.last_probe_epoch = now
+            self.last_probe_ip = ip
+            if not ip:
+                self.status = "unknown"
+            elif expected_ip and ip != expected_ip:
+                self.status = "mismatch"
+            else:
+                self.status = "verified"
+                self.last_verified_ip = ip
+                self.last_verified_epoch = now
+            self._has_new_result = True
+            self._in_flight = False
+
+    def consume_snapshot(self) -> dict:
+        with self._lock:
+            snap = {
+                "has_new": self._has_new_result,
+                "in_flight": self._in_flight,
+                "status": self.status,
+                "last_probe_ip": self.last_probe_ip,
+                "last_verified_ip": self.last_verified_ip,
+                "last_verified_epoch": self.last_verified_epoch,
+                "last_probe_epoch": self.last_probe_epoch,
+            }
+            self._has_new_result = False
+            return snap
+
+
+def get_console_user() -> tuple:
+    """读取当前前台桌面控制台用户 (/dev/console)，返回 (username, uid)"""
+    try:
+        uid = os.stat("/dev/console").st_uid
+        return pwd.getpwuid(uid).pw_name, uid
+    except Exception:
+        return "", -1
+
+
+def find_network_service_for_nic(nic: str) -> str:
+    res = subprocess.run(
+        ["/usr/sbin/networksetup", "-listnetworkserviceorder"],
+        capture_output=True,
+        text=True,
+    )
+    current_svc = ""
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        m_svc = re.match(r"^\(\d+\)\s+(.+)$", line)
+        if m_svc and not line.startswith("(Hardware Port:"):
+            current_svc = m_svc.group(1).strip()
+        elif "Device:" in line and current_svc:
+            if f"Device: {nic})" in line or f"Device: {nic}," in line:
+                return current_svc
+    return "Wi-Fi"
+
+
+def parse_networksetup_proxy(getter_flag: str, service: str) -> dict:
+    res = subprocess.run(
+        ["/usr/sbin/networksetup", getter_flag, service],
+        capture_output=True,
+        text=True,
+    )
+    info = {"enabled": False, "server": "", "port": 0}
+    for line in res.stdout.splitlines():
+        if ":" not in line:
+            continue
+        k, v = [x.strip() for x in line.split(":", 1)]
+        if k == "Enabled":
+            info["enabled"] = v.lower() == "yes"
+        elif k == "Server":
+            info["server"] = v
+        elif k == "Port":
+            try:
+                info["port"] = int(v)
+            except ValueError:
+                info["port"] = 0
+    return info
+
+
+def apply_proxy_kind(setter_flag: str, state_flag: str, service: str, cfg_item: dict):
+    if cfg_item.get("enabled") and cfg_item.get("server") and cfg_item.get("port"):
+        subprocess.run(
+            ["/usr/sbin/networksetup", setter_flag, service, cfg_item["server"], str(cfg_item["port"])],
+            capture_output=True,
+        )
+        subprocess.run(["/usr/sbin/networksetup", state_flag, service, "on"], capture_output=True)
+    else:
+        subprocess.run(["/usr/sbin/networksetup", state_flag, service, "off"], capture_output=True)
+
+
+def sync_console_sysproxy(isolated_user: str, proxy_port: int, bound_nic: str):
+    c_user, c_uid = get_console_user()
+    if c_uid < 500 or not c_user:
+        return
+
+    svc = find_network_service_for_nic(bound_nic or "en0")
+
+    if c_user == isolated_user:
+        if not SAVED_PROXY_FILE.is_file():
+            snap = {
+                "service": svc,
+                "web": parse_networksetup_proxy("-getwebproxy", svc),
+                "secure": parse_networksetup_proxy("-getsecurewebproxy", svc),
+                "socks": parse_networksetup_proxy("-getsocksfirewallproxy", svc),
+            }
+            SAVED_PROXY_FILE.write_text(json.dumps(snap, indent=2), encoding="utf-8")
+            os.chmod(SAVED_PROXY_FILE, 0o600)
+            log(f"🔀 前台已切入隔离账户 ({isolated_user})，已保存主账号系统代理快照并切换 {svc} -> 127.0.0.1:{proxy_port}")
+
+        cur_web = parse_networksetup_proxy("-getwebproxy", svc)
+        if (not cur_web["enabled"]) or cur_web["server"] != "127.0.0.1" or cur_web["port"] != proxy_port:
+            target = {"enabled": True, "server": "127.0.0.1", "port": proxy_port}
+            apply_proxy_kind("-setwebproxy", "-setwebproxystate", svc, target)
+            apply_proxy_kind("-setsecurewebproxy", "-setsecurewebproxystate", svc, target)
+            apply_proxy_kind("-setsocksfirewallproxy", "-setsocksfirewallproxystate", svc, target)
+            subprocess.run(
+                ["/usr/sbin/networksetup", "-setproxybypassdomains", svc, "127.0.0.1", "localhost", "*.local"],
+                capture_output=True,
+            )
+    else:
+        if SAVED_PROXY_FILE.is_file():
+            try:
+                snap = json.loads(SAVED_PROXY_FILE.read_text(encoding="utf-8"))
+                restore_svc = snap.get("service") or svc
+                apply_proxy_kind("-setwebproxy", "-setwebproxystate", restore_svc, snap.get("web", {}))
+                apply_proxy_kind("-setsecurewebproxy", "-setsecurewebproxystate", restore_svc, snap.get("secure", {}))
+                apply_proxy_kind("-setsocksfirewallproxy", "-setsocksfirewallproxystate", restore_svc, snap.get("socks", {}))
+                log(f"🔀 前台已切回主账号 ({c_user})，已还原 {restore_svc} 原系统代理配置")
+            except Exception as e:
+                log(f"⚠️ 还原系统代理快照异常: {e}")
+            finally:
+                SAVED_PROXY_FILE.unlink(missing_ok=True)
+
+
 def write_state(data: dict):
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     tmp = STATE_FILE.with_suffix(".tmp")
@@ -215,15 +532,21 @@ def main():
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-    log("🛡️  Claude 隔离防泄露熔断守护进程 (v2 智能分级版) 已启动")
+    ipv6_ctrl = IPv6ControlListener(IPV6_CONTROL_PORT)
+    ipv6_ctrl.start()
+    prober = ExitIPProber()
+
+    log("🛡️  Claude 隔离监控与异常断网保护守护进程 (v3 非阻塞严格核验版) 已启动")
     lockdown_active = False
-    last_ip_check = 0.0
-    last_verified_ip = ""
+    last_ip_dispatch = 0.0
+    last_fail_notify = 0.0
+    last_fuse_error = ""
 
     while True:
         cfg = load_env()
         isolated_user = cfg["ISOLATED_USER"]
         proxy_port = int(cfg["PROXY_PORT"])
+        controller_port = int(cfg.get("CONTROLLER_PORT", "19090"))
         expected_ip = cfg["EXPECTED_EXIT_IP"].strip()
         local_interval = float(cfg.get("WATCHDOG_LOCAL_INTERVAL", "1.0"))
         ip_interval = float(cfg.get("WATCHDOG_IP_CHECK_INTERVAL", "15"))
@@ -234,26 +557,40 @@ def main():
             time.sleep(3)
             continue
 
-        pf_enabled, anchor_count = check_pf()
-        proxy_up = check_proxy_port(proxy_port)
+        pf_enabled, anchor_count, pf_mode = check_pf_detailed()
+        proxy_up = check_tcp_open("127.0.0.1", proxy_port, socket.AF_INET)
         bound_nic = get_bound_nic()
         nic_alive = has_physical_ipv4(bound_nic)
         sensitive_running = len(find_sensitive_pids(uid)) > 0
 
-        # 1. 内核 pf 防线自愈与 0 容忍保护（最高优先级）
-        if (not pf_enabled) or (anchor_count == 0):
-            if not lockdown_active:
-                subprocess.run(["/bin/bash", str(LIBEXEC_DIR / "load-pf.sh"), "load"], capture_output=True)
-                pf_enabled, anchor_count = check_pf()
-                if (not pf_enabled) or (anchor_count == 0):
-                    trigger_fuse(uid, f"内核 pf 防火墙失效且无法自动重载 (enabled={pf_enabled}, rules={anchor_count})")
-                    lockdown_active = True
+        # 0. 快速用户切换系统代理自动同步
+        sync_console_sysproxy(isolated_user, proxy_port, bound_nic)
 
-        # 2. 物理网卡切换自愈（如 Wi-Fi <-> 有线切换；瞬时 Wi-Fi 抖动不杀进程，因 pf 已锁死直连）
+        # 1. 内核 PF 防线自愈与严格复核（绝不在失败后假装已封锁而跳过重试）
+        if pf_mode == "degraded":
+            ok_load, msg_load, pf_mode = apply_pf_action("load")
+            if ok_load:
+                log(f"✅ PF 异常已自动自愈恢复正常规则: {msg_load}", fuse=True)
+                lockdown_active = False
+                last_fuse_error = ""
+            else:
+                now = time.time()
+                should_notify = (now - last_fail_notify) >= 15.0
+                res = trigger_fuse(uid, f"内核 PF 异常且重载失败 ({msg_load})", notify=should_notify)
+                if should_notify:
+                    last_fail_notify = now
+                pf_mode = res["pf_mode"]
+                # 仅当实际内核状态确认为 lockdown 时才置 True；若封锁同样失败，必须保持 False 以在下轮持续重试！
+                lockdown_active = res["pf_locked"]
+                last_fuse_error = "" if res["pf_locked"] else res["pf_msg"]
+        elif pf_mode == "lockdown":
+            lockdown_active = True
+
+        # 2. 物理网卡切换自愈
         if (not nic_alive) and cfg.get("PHYSICAL_NIC", "auto") == "auto":
             new_nic = detect_active_nic()
             if new_nic and new_nic != bound_nic and has_physical_ipv4(new_nic):
-                log(f"🔄 检测到物理网卡切换 ({bound_nic} -> {new_nic})，无缝重绑链式代理")
+                log(f"🔄 检测到物理网卡切换 ({bound_nic} -> {new_nic})，重启链式代理重绑网卡")
                 subprocess.run(
                     ["/bin/launchctl", "kickstart", "-k", "system/com.claude.isolation.mihomo"],
                     capture_output=True,
@@ -261,40 +598,72 @@ def main():
                 time.sleep(1.5)
                 bound_nic = get_bound_nic()
                 nic_alive = has_physical_ipv4(bound_nic)
-                proxy_up = check_proxy_port(proxy_port)
+                proxy_up = check_tcp_open("127.0.0.1", proxy_port, socket.AF_INET)
 
-        # 3. 出口静态住宅 IP 漂移巡检（0 容忍：一旦出口 IP 变成非锁定 IP，立即秒杀！）
-        if pf_enabled and anchor_count > 0 and proxy_up and nic_alive:
-            now = time.time()
-            eff_interval = ip_interval if sensitive_running else max(60.0, ip_interval * 4)
-            if (now - last_ip_check) >= eff_interval or lockdown_active:
-                last_ip_check = now
-                actual_ip = probe_exit_ip(proxy_port)
-                if actual_ip:
-                    if expected_ip and actual_ip != expected_ip:
-                        # 真实高危：出口 IP 漂移！立即 lockdown + SIGKILL 强杀！
-                        trigger_fuse(uid, f"出口 IP 漂移告警！实测={actual_ip} ≠ 锁定目标={expected_ip}")
-                        lockdown_active = True
-                    else:
-                        last_verified_ip = actual_ip
-                        if lockdown_active:
-                            log(f"✅ 静态住宅 IP ({actual_ip}) 校验恢复通过，自动解除熔断锁死", fuse=True)
-                            subprocess.run(
-                                ["/bin/bash", str(LIBEXEC_DIR / "load-pf.sh"), "load"],
-                                capture_output=True,
-                            )
-                            lockdown_active = False
+        # 3. 异步出口 IP 核对（完全不阻塞 1s 本地主循环）
+        now = time.time()
+        eff_interval = ip_interval if sensitive_running else max(60.0, ip_interval * 4)
+        if pf_mode in ("normal", "lockdown") and proxy_up and nic_alive:
+            if (now - last_ip_dispatch) >= eff_interval or (lockdown_active and (now - last_ip_dispatch) >= 10.0):
+                if prober.trigger_async(proxy_port, expected_ip):
+                    last_ip_dispatch = now
 
-        pf_enabled, anchor_count = check_pf()
+        ip_snap = prober.consume_snapshot()
+        if ip_snap["has_new"]:
+            if ip_snap["status"] == "mismatch":
+                res = trigger_fuse(
+                    uid,
+                    f"出口 IP 漂移！实测={ip_snap['last_probe_ip']} ≠ 锁定目标={expected_ip}",
+                    notify=True,
+                )
+                pf_mode = res["pf_mode"]
+                lockdown_active = res["pf_locked"]
+                last_fuse_error = "" if res["pf_locked"] else res["pf_msg"]
+            elif ip_snap["status"] == "unknown":
+                log("⚠️ 后台出口 IP 探活失败，当前出口状态标记为 unknown（不误杀，继续按 PF 规则限制直连）")
+            elif ip_snap["status"] == "verified" and lockdown_active:
+                ok_restore, msg_restore, pf_mode = apply_pf_action("load")
+                if ok_restore:
+                    log(
+                        f"✅ 出口 IP ({ip_snap['last_verified_ip']}) 核对通过，且正常隔离规则恢复成功: {msg_restore}",
+                        fuse=True,
+                    )
+                    lockdown_active = False
+                    last_fuse_error = ""
+                else:
+                    log(
+                        f"❌ 出口 IP 虽已恢复，但恢复正常 PF 规则失败: {msg_restore}（保持封锁/告警状态并在下轮重试）",
+                        fuse=True,
+                    )
+                    last_fuse_error = msg_restore
+                    lockdown_active = (pf_mode == "lockdown")
+
+        # 4. 刷新实测控制端口与宿主机状态快照供安检使用
+        pf_enabled, anchor_count, pf_mode = check_pf_detailed()
+        control_ports = {
+            str(controller_port): check_tcp_open("127.0.0.1", controller_port, socket.AF_INET),
+            "7890": check_tcp_open("127.0.0.1", 7890, socket.AF_INET),
+            "9090": check_tcp_open("127.0.0.1", 9090, socket.AF_INET),
+            "53": check_tcp_open("127.0.0.1", 53, socket.AF_INET),
+            f"ipv6_{IPV6_CONTROL_PORT}": ipv6_ctrl.running and check_tcp_open("::1", IPV6_CONTROL_PORT, socket.AF_INET6),
+        }
+
         write_state({
             "last_check_epoch": time.time(),
             "pf_enabled": pf_enabled,
+            "pf_mode": pf_mode,
             "anchor_rules_count": anchor_count,
             "proxy_up": proxy_up,
             "bound_nic": bound_nic,
             "nic_alive": nic_alive,
             "lockdown_active": lockdown_active,
-            "last_verified_ip": last_verified_ip,
+            "last_fuse_error": last_fuse_error,
+            "ip_check_status": ip_snap["status"],
+            "last_verified_ip": ip_snap["last_verified_ip"],
+            "last_ip_verified_epoch": ip_snap["last_verified_epoch"],
+            "last_ip_probe_epoch": ip_snap["last_probe_epoch"],
+            "host_has_global_ipv6": check_host_has_global_ipv6(),
+            "control_ports": control_ports,
             "sensitive_running": sensitive_running,
         })
 
