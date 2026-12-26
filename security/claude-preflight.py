@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Claude 隔离账户 - 启动前 10 项硬核环境安检引擎 (claude-preflight)
-用法：
-  claude-preflight            # 终端彩色报告模式
-  claude-preflight --gui      # GUI 启动器模式（失败时弹出 macOS 原生告警窗阻断启动）
-  claude-preflight --json     # JSON 结构化输出
+Claude 隔离账户 - 启动前 10 项环境安检引擎 (claude-preflight)
+
+按静态安全审查整改（P0-02）：
+  - 严格区分三态结果：「已验证拦截 (verified_blocked)」「连接成功 (connected)」「无法判定 (indeterminate)」；
+  - 任何连接阻断校验必须有“有效对照（对照组可达 + PF 规则在位）”，缺少对照或无对应网络路由时
+    明确标为「无法判定」且不计入通过，绝不把所有 OSError/Timeout/空端口一律记为“已拦截”。
 """
 
 import argparse
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+import errno
 import grp
 import json
 import os
 import plistlib
 import pwd
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -25,6 +28,7 @@ from pathlib import Path
 ETC_DIR = Path("/usr/local/etc/claude-isolation")
 CONF_FILE = ETC_DIR / "config.env"
 STATE_FILE = Path("/var/run/claude-isolation/state.json")
+IPV6_CONTROL_PORT = 19091
 
 GREEN = "\033[32m"
 RED = "\033[31m"
@@ -32,6 +36,18 @@ YELLOW = "\033[33m"
 CYAN = "\033[36m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
+
+NO_ROUTE_ERRNOS = {
+    errno.ENETUNREACH,
+    errno.EHOSTUNREACH,
+    errno.ENETDOWN,
+    errno.EADDRNOTAVAIL,
+}
+REFUSED_ERRNOS = {
+    errno.ECONNREFUSED,
+    errno.EACCES,
+    errno.EPERM,
+}
 
 
 def load_env(path: Path) -> dict:
@@ -55,16 +71,75 @@ def load_env(path: Path) -> dict:
     return cfg
 
 
-def test_tcp_blocked(host: str, port: int, family=socket.AF_INET, timeout: float = 1.5) -> tuple:
-    """尝试绕过代理直接建立 TCP 连接；返回 (is_blocked, detail)"""
+def probe_tcp_outcome(host: str, port: int, family=socket.AF_INET, timeout: float = 1.5) -> tuple:
+    """
+    尝试绕过代理直接建立 TCP 连接，精确返回 (outcome, err_desc)：
+      - connected         : 直连成功（未拦截）
+      - refused_or_denied : 收到明确拒绝（ECONNREFUSED / EACCES / EPERM）
+      - no_route          : 本机无对应路由或网络未达（ENETUNREACH / EHOSTUNREACH 等）
+      - timeout           : 超时未响应（TimeoutError / ETIMEDOUT）
+      - other_error       : 其它异常
+    """
     sock = socket.socket(family, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
         sock.connect((host, port))
-        sock.close()
-        return False, f"危险！直连 {host}:{port} 居然成功了"
+        return "connected", "TCP握手成功"
+    except socket.timeout:
+        return "timeout", "TimeoutError"
     except OSError as e:
-        return True, f"已拦截 ({e.strerror or e.errno})"
+        code = e.errno
+        if code == errno.ETIMEDOUT:
+            return "timeout", f"ETIMEDOUT({code})"
+        if code in REFUSED_ERRNOS:
+            return "refused_or_denied", f"{e.strerror or code}"
+        if code in NO_ROUTE_ERRNOS:
+            return "no_route", f"{e.strerror or code}"
+        return "other_error", f"{e.strerror or code or type(e).__name__}"
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def classify_block_test(direct_outcome: str, control_ok: bool, pf_rule_loaded: bool, err_desc: str = "") -> tuple:
+    """
+    结合“对照组可达性”与“PF 规则在位状态”给出三态判定：
+      返回 (status: 'verified_blocked'|'connected'|'indeterminate', passed: bool, label: str)
+    缺少有效对照或无路由时一律返回 indeterminate 且 passed=False（绝不计入通过）。
+    """
+    if direct_outcome == "connected":
+        return "connected", False, "连接成功（未拦截！）"
+    if not control_ok:
+        return "indeterminate", False, f"无法判定（缺乏有效对照；直连={direct_outcome}:{err_desc}）"
+    if not pf_rule_loaded:
+        return "indeterminate", False, f"无法判定（PF隔离规则未确认在位；直连={direct_outcome}:{err_desc}）"
+    if direct_outcome in ("no_route", "other_error"):
+        return "indeterminate", False, f"无法判定（非明确拦截：{direct_outcome}:{err_desc}）"
+    if direct_outcome in ("refused_or_denied", "timeout"):
+        return "verified_blocked", True, f"已验证拦截（对照可达+PF在位+直连{direct_outcome}:{err_desc}）"
+    return "indeterminate", False, f"无法判定（{direct_outcome}:{err_desc}）"
+
+
+def probe_via_socks5(proxy_port: int, target_ipv4: str, target_port: int, timeout: float = 5.0) -> bool:
+    """通过本机专属 SOCKS5 代理做正对照组连通测试（RFC 1928，零外部依赖）"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(("127.0.0.1", proxy_port))
+        # Greeting: VER=5, NMETHODS=1, NO AUTH(0)
+        sock.sendall(b"\x05\x01\x00")
+        resp = sock.recv(2)
+        if len(resp) < 2 or resp[0] != 5 or resp[1] != 0:
+            return False
+        # CONNECT IPv4 target
+        req = b"\x05\x01\x00\x01" + socket.inet_aton(target_ipv4) + struct.pack("!H", target_port)
+        sock.sendall(req)
+        reply = sock.recv(10)
+        return len(reply) >= 2 and reply[0] == 5 and reply[1] == 0
+    except OSError:
+        return False
     finally:
         try:
             sock.close()
@@ -90,7 +165,6 @@ def fetch_exit_info(proxy_port: int) -> tuple:
         except json.JSONDecodeError:
             pass
 
-    # 兜底节点
     cmd2 = [
         "/usr/bin/curl",
         "-sS",
@@ -111,7 +185,6 @@ def fetch_exit_info(proxy_port: int) -> tuple:
 
 
 def derive_locale_tags(target_locale: str) -> tuple:
-    """从 TARGET_LOCALE（如 en_US.UTF-8）推导 (en_US, en-US, en)"""
     locale_base = target_locale.split(".", 1)[0].strip() or "en_US"
     lang_primary = locale_base.replace("_", "-")
     lang_fallback = locale_base.split("_", 1)[0]
@@ -119,7 +192,6 @@ def derive_locale_tags(target_locale: str) -> tuple:
 
 
 def parse_http_date_skew(date_header_value: str, local_epoch: float) -> float:
-    """计算本地 UTC 时间戳与 HTTP Date 响应头的绝对偏差（秒）"""
     server_dt = parsedate_to_datetime(date_header_value.strip())
     if server_dt.tzinfo is None:
         server_dt = server_dt.replace(tzinfo=timezone.utc)
@@ -127,7 +199,6 @@ def parse_http_date_skew(date_header_value: str, local_epoch: float) -> float:
 
 
 def check_utc_clock_skew(proxy_port: int, max_skew_seconds: float = 5.0) -> tuple:
-    """经隔离代理读取 HTTPS Date 响应头，校验本机 UTC 时钟偏差（无需放行 UDP 123）"""
     for url in ("https://ipinfo.io", "https://api.ipify.org"):
         t_before = time.time()
         res = subprocess.run(
@@ -159,7 +230,6 @@ def check_utc_clock_skew(proxy_port: int, max_skew_seconds: float = 5.0) -> tupl
 
 
 def read_macos_global_locale() -> tuple:
-    """读取当前用户实时生效的 macOS AppleLanguages 与 AppleLocale"""
     res = subprocess.run(
         ["/usr/bin/defaults", "export", "-g", "-"],
         capture_output=True,
@@ -178,7 +248,6 @@ def read_macos_global_locale() -> tuple:
 
 
 def read_chrome_policy(isolated_user: str, user_plist: Path = None) -> tuple:
-    """优先读取 macOS 托管策略 plist，不存在时回退至当前用户 Chrome 偏好 plist"""
     managed_path = Path(f"/Library/Managed Preferences/{isolated_user}/com.google.Chrome.plist")
     fallback_path = user_plist or (Path.home() / "Library/Preferences/com.google.Chrome.plist")
     for label, path in (("托管策略", managed_path), ("用户偏好", fallback_path)):
@@ -193,6 +262,21 @@ def read_chrome_policy(isolated_user: str, user_plist: Path = None) -> tuple:
     return "", {}
 
 
+def check_chrome_launcher_flags(
+    lang_primary: str,
+    launcher: Path = Path("/usr/local/libexec/claude-isolation/launch-chrome.sh"),
+) -> tuple:
+    flags = {"webrtc": False, "lang": False, "accept_lang": False}
+    try:
+        text = launcher.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False, flags
+    flags["webrtc"] = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in text
+    flags["lang"] = "--lang=" in text
+    flags["accept_lang"] = "--accept-lang=" in text
+    return all(flags.values()), flags
+
+
 def gui_alert(title: str, message: str):
     safe_title = title.replace('"', '\\"')
     safe_msg = message.replace('"', '\\"').replace("\n", "\\n")
@@ -204,12 +288,12 @@ def run_all_checks(cfg: dict) -> list:
     results = []
     isolated_user = cfg["ISOLATED_USER"]
     proxy_port = int(cfg["PROXY_PORT"])
+    controller_port = int(cfg["CONTROLLER_PORT"])
     expected_ip = cfg["EXPECTED_EXIT_IP"].strip()
     target_tz = cfg["TARGET_TIMEZONE"].strip()
     target_locale = cfg["TARGET_LOCALE"].strip()
     forbidden_countries = {c.strip().upper() for c in cfg["FORBIDDEN_COUNTRIES"].split(",") if c.strip()}
 
-    # 读取 root Watchdog 发布的实时内核状态快照
     watchdog_state = {}
     state_fresh = False
     if STATE_FILE.is_file():
@@ -219,6 +303,13 @@ def run_all_checks(cfg: dict) -> list:
             state_fresh = age < 8.0
         except Exception:
             watchdog_state = {}
+
+    pf_enabled = bool(watchdog_state.get("pf_enabled"))
+    pf_mode = str(watchdog_state.get("pf_mode", "normal" if pf_enabled else "degraded"))
+    anchor_count = int(watchdog_state.get("anchor_rules_count", 0))
+    pf_rule_loaded = state_fresh and pf_enabled and (pf_mode == "normal") and (anchor_count >= 4)
+    control_ports = watchdog_state.get("control_ports") or {}
+    host_has_ipv6 = bool(watchdog_state.get("host_has_global_ipv6", False))
 
     # ------------------------------------------------------------------
     # 安检 01/10：隔离账户身份与最小权限校验
@@ -239,58 +330,80 @@ def run_all_checks(cfg: dict) -> list:
     ))
 
     # ------------------------------------------------------------------
-    # 安检 02/10：macOS 内核 pf 防火墙启用状态与熔断守护心跳校验
+    # 安检 02/10：内核 pf 防火墙实际模式与守护心跳校验
     # ------------------------------------------------------------------
-    pf_ok = bool(watchdog_state.get("pf_enabled"))
-    anchor_ok = int(watchdog_state.get("anchor_rules_count", 0)) >= 4
     lockdown = bool(watchdog_state.get("lockdown_active"))
-    ok2 = state_fresh and pf_ok and anchor_ok and (not lockdown)
+    fuse_err = str(watchdog_state.get("last_fuse_error", "")).strip()
+    ok2 = pf_rule_loaded and (not lockdown) and (not fuse_err)
     if not state_fresh:
-        d2 = "断网熔断守护进程未运行或心跳超时 (>8s)"
-    elif lockdown:
-        d2 = "当前正处于【紧急断网熔断锁死】状态，等待网络恢复"
+        d2 = "守护进程未运行或心跳超时 (>8s)，无法判定 PF 状态"
+    elif fuse_err:
+        d2 = f"守护存在未清除的 PF 操作错误：{fuse_err}"
+    elif lockdown or pf_mode == "lockdown":
+        d2 = "当前处于 PF 紧急全封锁状态，等待出口恢复"
     else:
-        d2 = f"pf={pf_ok}, 隔离规则数={watchdog_state.get('anchor_rules_count', 0)}, 心跳正常"
-    results.append(("02/10", "内核 pf 防火墙与守护心跳", ok2, d2))
+        d2 = f"pf={pf_enabled}, 模式={pf_mode}, 规则数={anchor_count}, 心跳正常"
+    results.append(("02/10", "内核 pf 状态与守护心跳", ok2, d2))
 
     # ------------------------------------------------------------------
-    # 安检 03/10：IPv4 / IPv6 外部直连硬阻断穿刺实测
+    # 安检 03/10：外部直连拦截核验（带正对照组，区分已验证拦截 / 连接成功 / 无法判定）
     # ------------------------------------------------------------------
-    v4_blk, v4_msg = test_tcp_blocked("1.1.1.1", 443, socket.AF_INET, timeout=1.5)
-    v6_blk, v6_msg = test_tcp_blocked("2606:4700:4700::1111", 443, socket.AF_INET6, timeout=1.0)
-    ok3 = v4_blk and v6_blk
+    v4_ctrl_ok = probe_via_socks5(proxy_port, "1.1.1.1", 443, timeout=5.0)
+    v4_out, v4_err = probe_tcp_outcome("1.1.1.1", 443, socket.AF_INET, timeout=1.5)
+    v4_status, v4_ok, v4_label = classify_block_test(v4_out, v4_ctrl_ok, pf_rule_loaded, v4_err)
+
+    # IPv6 核验：优先看本机是否有全局 IPv6 路由；若无全局 IPv6，明确标明并用 [::1]:19091 root 对照核验 pf inet6
+    v6_ext_out, v6_ext_err = probe_tcp_outcome("2606:4700:4700::1111", 443, socket.AF_INET6, timeout=1.0)
+    if v6_ext_out == "connected":
+        v6_ok = False
+        v6_label = "外部IPv6=连接成功（未拦截！）"
+    elif host_has_ipv6:
+        # 有全局 IPv6 路由时，必须明确观测到拦截且非 no_route
+        _, v6_ok, v6_raw = classify_block_test(v6_ext_out, True, pf_rule_loaded, v6_ext_err)
+        v6_label = f"外部IPv6={v6_raw}"
+    else:
+        # 无全局 IPv6 路由：诚实标注外部无法判定，同时必须通过 [::1]:19091 本地 IPv6 对照核验 pf inet6 拦截
+        v6_ctrl_ok = bool(control_ports.get(f"ipv6_{IPV6_CONTROL_PORT}", False))
+        v6_lo_out, v6_lo_err = probe_tcp_outcome("::1", IPV6_CONTROL_PORT, socket.AF_INET6, timeout=0.8)
+        _, v6_ok, v6_lo_label = classify_block_test(v6_lo_out, v6_ctrl_ok, pf_rule_loaded, v6_lo_err)
+        v6_label = f"外部IPv6=无全局路由; 本地inet6对照([::1]:{IPV6_CONTROL_PORT})={v6_lo_label}"
+
+    ok3 = v4_ok and v6_ok
     results.append((
         "03/10",
-        "IPv4/IPv6 外部直连防泄露实测",
+        "外部直连拦截核验 (带正对照)",
         ok3,
-        f"IPv4直连:{v4_msg} | IPv6直连:{v6_msg}",
+        f"IPv4(1.1.1.1:443)={v4_label} | {v6_label}",
     ))
 
     # ------------------------------------------------------------------
-    # 安检 04/10：主账号 FlClash 控制面隔离与系统代理端口防串号校验
+    # 安检 04/10：主账号代理端口与控制面硬隔离核验（带 root 监听对照）
     # ------------------------------------------------------------------
-    c9090_blk, _ = test_tcp_blocked("127.0.0.1", 9090, socket.AF_INET, timeout=0.8)
-    c19090_blk, _ = test_tcp_blocked("127.0.0.1", int(cfg["CONTROLLER_PORT"]), socket.AF_INET, timeout=0.8)
-    # 7890 端口要么不可达，要么已被 pf rdr 内核透明劫持到专属静态住宅代理（出口必须等于 expected_ip）
-    c7890_blk, _ = test_tcp_blocked("127.0.0.1", 7890, socket.AF_INET, timeout=0.6)
-    if c7890_blk:
-        hijack_ok = True
-        hijack_desc = "7890已阻断"
-    else:
-        chk7890 = subprocess.run(
-            ["/usr/bin/curl", "-sS", "--max-time", "8", "--proxy", "http://127.0.0.1:7890", "https://api.ipify.org"],
-            capture_output=True,
-            text=True,
-        )
-        ip7890 = chk7890.stdout.strip()
-        hijack_ok = bool(expected_ip) and (ip7890 == expected_ip)
-        hijack_desc = f"7890已由pf透明劫持至静态IP({ip7890 or '失败'})"
-    ok4 = hijack_ok and c9090_blk and c19090_blk
+    ctrl_listening = bool(control_ports.get(str(controller_port), False))
+    ctrl_out, ctrl_err = probe_tcp_outcome("127.0.0.1", controller_port, socket.AF_INET, timeout=0.6)
+    _, ctrl_ok, ctrl_label = classify_block_test(ctrl_out, ctrl_listening, pf_rule_loaded, ctrl_err)
+
+    port_details = [f"控制面{controller_port}={ctrl_label}"]
+    extra_ok = True
+    for p_num in (7890, 9090):
+        p_listen = bool(control_ports.get(str(p_num), False))
+        p_out, p_err = probe_tcp_outcome("127.0.0.1", p_num, socket.AF_INET, timeout=0.6)
+        if p_out == "connected":
+            extra_ok = False
+            port_details.append(f"{p_num}=连接成功（串入主账号！）")
+        elif p_listen:
+            _, p_ok, p_label = classify_block_test(p_out, True, pf_rule_loaded, p_err)
+            extra_ok = extra_ok and p_ok
+            port_details.append(f"{p_num}={p_label}")
+        else:
+            port_details.append(f"{p_num}=本机未监听(无串号源)")
+
+    ok4 = ctrl_ok and extra_ok
     results.append((
         "04/10",
-        "主账号 FlClash 防串号与透明劫持",
+        "回环代理端口硬隔离核验 (带监听对照)",
         ok4,
-        f"{hijack_desc}, 9090隔离={c9090_blk}, 控制面{cfg['CONTROLLER_PORT']}隔离={c19090_blk}",
+        " | ".join(port_details),
     ))
 
     # ------------------------------------------------------------------
@@ -313,20 +426,20 @@ def run_all_checks(cfg: dict) -> list:
     ))
 
     # ------------------------------------------------------------------
-    # 安检 06/10：静态住宅落地 IP 严格一致性校验
+    # 安检 06/10：静态住宅出口 IP 实时核对
     # ------------------------------------------------------------------
     exit_ok, exit_info = fetch_exit_info(proxy_port) if proxy_up else (False, {"error": "代理离线"})
     actual_ip = str(exit_info.get("ip", "")).strip()
     ok6 = exit_ok and bool(expected_ip) and (actual_ip == expected_ip)
     results.append((
         "06/10",
-        "静态住宅落地 IP 精确锁定",
+        "静态住宅出口 IP 精确核对",
         ok6,
-        f"实测出口={actual_ip or '获取失败'} | 锁定目标={expected_ip or '未配置'}",
+        f"实测出口={actual_ip or '获取失败(状态未知)'} | 锁定目标={expected_ip or '未配置'}",
     ))
 
     # ------------------------------------------------------------------
-    # 安检 07/10：出口地区合规与 ASN 纯净度校验
+    # 安检 07/10：出口地区合规与 ASN 展示
     # ------------------------------------------------------------------
     country = str(exit_info.get("country", "")).upper()
     org = str(exit_info.get("org", ""))
@@ -339,17 +452,32 @@ def run_all_checks(cfg: dict) -> list:
     ))
 
     # ------------------------------------------------------------------
-    # 安检 08/10：本地 DNS 53 端口阻断与远程解析校验
+    # 安检 08/10：直连 DNS 拦截核验（带 1.1.1.1:53 代理对照）与远程解析配置
     # ------------------------------------------------------------------
-    dns53_blk, dns53_msg = test_tcp_blocked("127.0.0.1", 53, socket.AF_INET, timeout=0.6)
+    dns_ctrl_ok = probe_via_socks5(proxy_port, "1.1.1.1", 53, timeout=5.0)
+    dns_ext_out, dns_ext_err = probe_tcp_outcome("1.1.1.1", 53, socket.AF_INET, timeout=1.2)
+    _, dns_ext_ok, dns_ext_label = classify_block_test(dns_ext_out, dns_ctrl_ok, pf_rule_loaded, dns_ext_err)
+
+    lo53_listen = bool(control_ports.get("53", False))
+    lo53_out, lo53_err = probe_tcp_outcome("127.0.0.1", 53, socket.AF_INET, timeout=0.6)
+    if lo53_out == "connected":
+        lo53_ok = False
+        lo53_desc = "本地53=连接成功（未拦截！）"
+    elif lo53_listen:
+        _, lo53_ok, lo53_lbl = classify_block_test(lo53_out, True, pf_rule_loaded, lo53_err)
+        lo53_desc = f"本地53={lo53_lbl}"
+    else:
+        lo53_ok = True
+        lo53_desc = "本地53=本机未监听"
+
     all_proxy_env = os.environ.get("ALL_PROXY", "") or os.environ.get("all_proxy", "")
     remote_dns_env = ("socks5h://" in all_proxy_env) or (f"127.0.0.1:{proxy_port}" in os.environ.get("HTTPS_PROXY", ""))
-    ok8 = dns53_blk and exit_ok and remote_dns_env
+    ok8 = dns_ext_ok and lo53_ok and exit_ok and remote_dns_env
     results.append((
         "08/10",
-        "远程 DNS 防泄露链路校验",
+        "直连 DNS 阻断与远程解析配置核验",
         ok8,
-        f"本地53端口:{dns53_msg} | 远程解析环境变量={'就绪' if remote_dns_env else '缺失(请检查 ~/.zshrc)'}",
+        f"外部DNS(1.1.1.1:53)={dns_ext_label} | {lo53_desc} | 代理环境变量={'就绪' if remote_dns_env else '缺失'}",
     ))
 
     # ------------------------------------------------------------------
@@ -388,7 +516,7 @@ def run_all_checks(cfg: dict) -> list:
     ))
 
     # ------------------------------------------------------------------
-    # 安检 10/10：Chrome 托管策略 (WebRTC/语言) 与高危抓包进程排查
+    # 安检 10/10：Chrome 启动器参数 (WebRTC/语言) 与抓包进程排查
     # ------------------------------------------------------------------
     bad_procs = []
     ps_out = subprocess.run(["/bin/ps", "-u", str(curr_uid), "-o", "comm="], capture_output=True, text=True).stdout
@@ -397,30 +525,35 @@ def run_all_checks(cfg: dict) -> list:
             bad_procs.append(suspect)
 
     policy_src, policy_data = read_chrome_policy(isolated_user)
-    webrtc_ok = policy_data.get("WebRtcIPHandling") == "disable_non_proxied_udp"
+    _, launcher_flags = check_chrome_launcher_flags(lang_primary)
+
+    webrtc_ok = launcher_flags.get("webrtc", False) or (
+        policy_data.get("WebRtcIPHandling") == "disable_non_proxied_udp"
+    )
     app_locale = str(policy_data.get("ApplicationLocaleValue", "")).strip()
     forced_langs = policy_data.get("ForcedLanguages") or []
     if isinstance(forced_langs, str):
         forced_langs = [forced_langs]
     forced_langs = [str(x).strip() for x in forced_langs if str(x).strip()]
 
-    ui_locale_ok = app_locale.lower() == lang_primary.lower()
-    forced_lang_ok = (
-        bool(forced_langs)
+    policy_lang_ok = (
+        app_locale.lower() == lang_primary.lower()
+        and bool(forced_langs)
         and forced_langs[0].lower() == lang_primary.lower()
         and not any(l.lower().startswith("zh") for l in forced_langs)
     )
+    lang_locked = launcher_flags.get("lang", False) and launcher_flags.get("accept_lang", False)
+    lang_policy_ok = lang_locked or policy_lang_ok
 
-    ok10 = (len(bad_procs) == 0) and webrtc_ok and ui_locale_ok and forced_lang_ok
+    ok10 = (len(bad_procs) == 0) and webrtc_ok and lang_policy_ok
     results.append((
         "10/10",
-        "Chrome 托管策略 (WebRTC/语言) 与抓包排查",
+        "Chrome 启动器 (WebRTC/语言) 与抓包排查",
         ok10,
         (
-            f"异常进程={bad_procs or '无'} | 策略来源={policy_src or '未找到'} | "
-            f"WebRTC锁定={webrtc_ok} | "
-            f"ApplicationLocaleValue={app_locale or '未设'} | "
-            f"ForcedLanguages={forced_langs or '未设'}"
+            f"异常进程={bad_procs or '无'} | WebRTC锁定={webrtc_ok} | "
+            f"启动器参数(--lang/--accept-lang)={'已锁定' if lang_locked else '缺失'} | "
+            f"托管策略={policy_src or '无(非MDM机器登录时会被系统清空，属正常)'}"
         ),
     ))
 
@@ -458,14 +591,14 @@ def main():
 
     print(f"{CYAN}================================================================={RESET}")
     if passed:
-        print(f"{GREEN}{BOLD}🛡️  10 项环境安检全部通过！静态住宅 IP 已锁定，允许安全启动。{RESET}\n")
+        print(f"{GREEN}{BOLD}🛡️  10 项环境安检全部通过！出口与拦截对照核验正常，允许启动。{RESET}\n")
         sys.exit(0)
     else:
-        print(f"{RED}{BOLD}🚨 环境安检未通过（{len(failed_lines)} 项异常），已阻止启动以防账号风控！{RESET}\n")
+        print(f"{RED}{BOLD}🚨 环境安检未通过（{len(failed_lines)} 项异常或无法判定），已阻止启动！{RESET}\n")
         if args.gui:
             gui_alert(
                 "Claude 环境安检未通过 — 已拦截启动",
-                "以下安检项异常，为防止 IP/DNS/时区泄露已阻止启动：\n\n" + "\n".join(failed_lines[:5]),
+                "以下安检项异常或无法判定，已阻止启动：\n\n" + "\n".join(failed_lines[:5]),
             )
         sys.exit(1)
 
