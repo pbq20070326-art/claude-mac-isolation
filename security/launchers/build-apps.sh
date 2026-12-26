@@ -78,6 +78,18 @@ fi
 
 # 使用隔离账户原生 Chrome 数据目录（配合 /Library/Managed Preferences/claude/com.google.Chrome.plist 托管策略），
 # 确保从 Claude 桌面端点 Google OAuth 登录跳浏览器时，直接复用同一个隔离 Chrome 实例，绝不双开或断流！
+# 由 TARGET_LOCALE 推导 Chrome 界面语言与 Accept-Language（如 en_US.UTF-8 -> en-US / en-US,en）
+LOCALE_BASE="${TARGET_LOCALE%%.*}"
+LANG_TAG="${LOCALE_BASE//_/-}"
+LANG_FALLBACK="${LOCALE_BASE%%_*}"
+if [[ "$LANG_TAG" == "$LANG_FALLBACK" ]]; then
+    ACCEPT_LANG="$LANG_TAG"
+else
+    ACCEPT_LANG="${LANG_TAG},${LANG_FALLBACK}"
+fi
+
+# 注意：非 MDM 的 Mac 上 macOS ManagedClient 会在用户登录时清空 /Library/Managed Preferences，
+# 所以语言/WebRTC 以命令行参数强制锁定，托管策略仅作加固。
 nohup "$CHROME_BIN" \
     --proxy-server="socks5://127.0.0.1:${PROXY_PORT}" \
     --proxy-bypass-list="127.0.0.1;localhost;[::1]" \
@@ -85,7 +97,8 @@ nohup "$CHROME_BIN" \
     --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
     --enforce-webrtc-ip-permission-check \
     --disable-features=AsyncDns,DnsOverHttps \
-    --lang=en-US \
+    --lang="${LANG_TAG}" \
+    --accept-lang="${ACCEPT_LANG}" \
     --no-first-run >/dev/null 2>&1 &
 EOS
 chmod 755 "${LIBEXEC_DIR}/launch-chrome.sh"
